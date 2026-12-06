@@ -35,8 +35,9 @@ Each unit folder has a short README covering what I built and the sources I foll
 | 10 | **Bayesian linear regression**: a posterior over the weights of 20 Gaussian basis features, built in one batch or one look at a time, as a map of a toy one-dimensional world: its mean, its uncertainty band, and a normalised surprise ε² that reads true noise over assumed noise | C | Done |
 | 11 | **Where to look, UCB**: the unit 10 map choosing its next look where μ + κσ is largest, scored by how many of 30 looks land on the object, against random, raster, greedy and uncertainty-only search and across a sweep of κ | B, C | Done |
 | 12 | **Forgetting**: exponential forgetting in the unit 10 map, decaying toward zero or toward the prior: γ as a memory of 1/(1 − γ) looks, how fast the map drops a bump that vanishes, and what forgetting costs when nothing changes | C | Done |
+| 13 | **GPT-2 reproduction**: GPT-2 (124M) rebuilt in PyTorch to load OpenAI's released weights, then trained from scratch with GPT-3's training setup (AdamW with weight decay, a cosine learning-rate schedule, gradient accumulation, mixed precision and flash attention) on FineWeb-Edu, and scored on HellaSwag | A | In progress |
 
-What's next: a GPT-2 reproduction that loads the real GPT-2 weights, PPO on CartPole, a predictive coding network beside a backprop twin, an HRR capacity curve, an enumerative program synthesizer for a grid DSL, and an LLM agent loop with no framework.
+What's next: PPO on CartPole, a predictive coding network beside a backprop twin, an HRR capacity curve, an enumerative program synthesizer for a grid DSL, and an LLM agent loop with no framework.
 
 ## Credits
 
@@ -46,6 +47,7 @@ What's next: a GPT-2 reproduction that loads the real GPT-2 weights, PPO on Cart
 - **08 GPT from scratch** follows Andrej Karpathy's [Let's build GPT](https://www.youtube.com/watch?v=kCc8FmEb1nY) lecture in [Neural Networks: Zero to Hero](https://karpathy.ai/zero-to-hero.html), and `input.txt` (Tiny Shakespeare) comes from his [char-rnn](https://github.com/karpathy/char-rnn) repo. The design is his.
 - **09 GPT tokenizer** follows Andrej Karpathy's [Let's build the GPT Tokenizer](https://www.youtube.com/watch?v=zduSFxRajkE) lecture in [Neural Networks: Zero to Hero](https://karpathy.ai/zero-to-hero.html) and his [minbpe](https://github.com/karpathy/minbpe) repo. The design is his, and minbpe is MIT-licensed.
 - **10–12 Bayesian learning** follows Martin Krasser's [bayesian-machine-learning](https://github.com/krasserm/bayesian-machine-learning) notebooks on Bayesian linear regression and Bayesian optimization (Apache-2.0) and Apoorv Agnihotri and Nipun Batra's [*Exploring Bayesian Optimization*](https://distill.pub/2020/bayesian-optimization/) (Distill, 2020, CC BY 4.0), then my Bench worksheet for the steps past them.
+- **13 GPT-2 reproduction** follows Andrej Karpathy's [Let's reproduce GPT-2 (124M)](https://www.youtube.com/watch?v=l8pRSuU81PU) lecture in [Neural Networks: Zero to Hero](https://karpathy.ai/zero-to-hero.html) and his [build-nanogpt](https://github.com/karpathy/build-nanogpt) repo. The design is his, and build-nanogpt is MIT-licensed.
 
 ## Contact
 
