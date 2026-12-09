@@ -101,6 +101,23 @@ class GPT(nn.Module):
         ))
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False) # final classifier: projects from n_embd (768) -> vocab_size (50257)
         
+    def forward(self, idx):
+        # idx is of shape (B, T)
+        B, T = idx.size()
+        assert T <= self.config.block_size, f"Cannot forward sequence of lenth {T}, block size is "
+        # forward the token and position embeddings
+        pos = torch.arange(0, T, dtype=torch.long, device=idx.device) # shape (T)
+        pos_emb = self.transformer.wpe(pos) # position embeddings of shape (T, n_embd)
+        tok_emb = self.transformer.wte(idx) # token embeddings of shape (B, T, n_embd)
+        x = tok_emb + pos_emb
+        # forward the blocks of the transformer
+        for block in self.transformer.h:
+            x = block(x)
+        # forward the final layernorm and the classifier
+        x = self.transformer.ln_f(x)
+        logits = self.lm_head(x) # (B, T, vocab_size)
+        return logits
+        
     # Load and initialize GPT-2 weights
     @classmethod
     def from_pretrained(cls, model_type):
@@ -150,3 +167,56 @@ class GPT(nn.Module):
                     sd[k].copy_(sd_hf[k])
                     
         return model
+    
+# ---------------------------------------------------------------------------------------------------------
+num_return_sequences = 5
+max_length = 20
+
+# model = GPT.from_pretrained('gpt2')
+model = GPT(GPTConfig()) # initialize random model
+model.eval() # might do nothing rn (no dropout, batchnorm)
+
+device = 'cpu'
+if torch.cuda.is_available():
+    device = 'cuda' # windows w/ gpu
+elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+    device = 'mps'  # mac
+print(f"using device: {device}")
+model.to(device)
+
+# prefix tokens
+import tiktoken
+enc = tiktoken.get_encoding('gpt2')
+tokens = enc.encode("Hello, I'm a language model,") # tokenize
+tokens = torch.tensor(tokens, dtype=torch.long) # (8,) num tokens in this case
+tokens = tokens.unsqueeze(0).repeat(num_return_sequences, 1) # (5, 8)
+x = tokens.to(device) # forward to get logits for 9th token
+
+# generate! right now x is (B, T) where B = 5, T = 8
+# set the seed to 42
+torch.manual_seed(42)
+if torch.cuda.is_available():
+    torch.device.manual_seed(42)
+while x.size(1) < max_length:
+    # forward the model to get the logits for the next token
+    with torch.no_grad():
+        logits = model(x) # (B, T, vocab_size)
+        # take the logits at the last position
+        logits = logits[:, -1, :] # (B, vocab_size)
+        # get the probabilities
+        probs = F.softmax(logits, dim=-1)
+        # do top-k sampling of 50 (huggingface pipeline default)
+        # topk_probs here becomes (5, 50), topk_indices is (5, 50)
+        topk_probs, topk_indices = torch.topk(probs, 50, dim=-1)
+        # select a token from the top-k probabilities
+        ix = torch.multinomial(topk_probs, 1) # (B, 1)
+        # gather the corresponding indices
+        xcol = torch.gather(topk_indices, -1, ix) # (B, 1)
+        # append new col to the sequence
+        x = torch.cat((x, xcol), dim=1)
+        
+# print the generated text
+for i in range(num_return_sequences):
+    tokens = x[i, :max_length].tolist()
+    decoded = enc.decode(tokens)
+    print(">", decoded)
