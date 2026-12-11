@@ -223,6 +223,8 @@ class DataLoaderLite:
         return x, y
     
 # ------------------------------------------------------------------------------------------------------------
+import time
+
 device = 'cpu'
 if torch.cuda.is_available():
     device = 'cuda' # windows w/ gpu
@@ -239,7 +241,9 @@ if torch.cuda.is_available():
 #max_length = 20
 #model = GPT.from_pretrained('gpt2')
 
-train_loader = DataLoaderLite(B=4, T=32)
+train_loader = DataLoaderLite(B=4, T=1024)
+
+torch.set_float32_matmul_precision('high') # does nothing on Mac
 
 # get logits
 model = GPT(GPTConfig())
@@ -249,13 +253,19 @@ model.to(device)
 # optimize!
 optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4) # Adam: alternative to stochastic gradient descent (SGD)
 for i in range(50):
+    t0 = time.time()
     x, y = train_loader.next_batch()
     x, y = x.to(device), y.to(device)
     optimizer.zero_grad()
     logits, loss = model(x, y)
     loss.backward()
     optimizer.step()
-    print(f"step {i}, loss: {loss.item()}")
+    
+    torch.mps.synchronize() # wait for the GPU to finish all work queued by CPU before reading the clock
+    t1 = time.time()
+    dt = (t1 - t0)*1000 # time difference in miliseconds
+    tokens_per_sec = (train_loader.B * train_loader.T) / (t1 - t0)
+    print(f"step {i}, loss: {loss.item()}, dt: {dt:.2f}ms, tok/sec: {tokens_per_sec}")
 
 import sys; sys.exit(0)
 
