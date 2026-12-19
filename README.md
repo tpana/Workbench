@@ -36,6 +36,7 @@ Each unit folder has a short README covering what I built and the sources I foll
 | 11 | **Where to look, UCB**: the unit 10 map choosing its next look where μ + κσ is largest, scored by how many of 30 looks land on the object, against random, raster, greedy and uncertainty-only search and across a sweep of κ | B, C | Done |
 | 12 | **Forgetting**: exponential forgetting in the unit 10 map, decaying toward zero or toward the prior: γ as a memory of 1/(1 − γ) looks, how fast the map drops a bump that vanishes, and what forgetting costs when nothing changes | C | Done |
 | 13 | **GPT-2 reproduction**: GPT-2 (124M) rebuilt in PyTorch to load OpenAI's released weights, then trained from scratch with GPT-3's training setup (AdamW with weight decay, a cosine learning-rate schedule, gradient accumulation, mixed precision and flash attention) on FineWeb-Edu, and scored on HellaSwag | A | In progress |
+| 14 | **microgpt, then post-training**: Karpathy's microgpt, a GPT trained and sampled in pure Python with no dependencies (its own scalar autograd, a one-layer transformer, Adam), typed as it stands, then grown into a tiny chat model: special tokens and a chat format, supervised fine-tuning, and reinforcement learning, each read beside the matching part of nanochat | A | In progress |
 
 What's next: PPO on CartPole, a predictive coding network beside a backprop twin, an HRR capacity curve, an enumerative program synthesizer for a grid DSL, and an LLM agent loop with no framework.
 
@@ -48,6 +49,7 @@ What's next: PPO on CartPole, a predictive coding network beside a backprop twin
 - **09 GPT tokenizer** follows Andrej Karpathy's [Let's build the GPT Tokenizer](https://www.youtube.com/watch?v=zduSFxRajkE) lecture in [Neural Networks: Zero to Hero](https://karpathy.ai/zero-to-hero.html) and his [minbpe](https://github.com/karpathy/minbpe) repo. The design is his, and minbpe is MIT-licensed.
 - **10–12 Bayesian learning** follows Martin Krasser's [bayesian-machine-learning](https://github.com/krasserm/bayesian-machine-learning) notebooks on Bayesian linear regression and Bayesian optimization (Apache-2.0) and Apoorv Agnihotri and Nipun Batra's [*Exploring Bayesian Optimization*](https://distill.pub/2020/bayesian-optimization/) (Distill, 2020, CC BY 4.0), then my Bench worksheet for the steps past them.
 - **13 GPT-2 reproduction** follows Andrej Karpathy's [Let's reproduce GPT-2 (124M)](https://www.youtube.com/watch?v=l8pRSuU81PU) lecture in [Neural Networks: Zero to Hero](https://karpathy.ai/zero-to-hero.html) and his [build-nanogpt](https://github.com/karpathy/build-nanogpt) repo. The design is his, and build-nanogpt is MIT-licensed.
+- **14 microgpt** follows Andrej Karpathy's [microgpt](https://karpathy.github.io/2026/02/12/microgpt/) post and [gist](https://gist.github.com/karpathy/8627fe009c40f57531cb18360106ce95), and reads alongside his [nanochat](https://github.com/karpathy/nanochat) repo. The design is his, and nanochat is MIT-licensed.
 
 ## Contact
 
