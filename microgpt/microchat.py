@@ -332,6 +332,6 @@ else:
     train(chat_example, 2000, 0.01)
     save('sft.json')
 score, by_letter = evaluate(follows_request)
-print(f"after SFT  | follows_request: {score: .2f} | chat loss: {chat_loss():.3f}")
+print(f"after SFT  | follows_request: {score:.2f} | chat loss: {chat_loss():.3f}")
 print("weakest letters: " + ', '.join(f"{l} {by_letter[l]:.2f}" for l in sorted(by_letter, key=by_letter.get)[:5]))
 show("--- SFT model ---")
