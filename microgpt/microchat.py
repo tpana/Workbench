@@ -288,3 +288,50 @@ random.seed(1)
 print("a conversation:", text(render('e', 'emma')[0]))
 print("its mask:      ", render('e', 'emma')[1])
 show("--- base model, given a chat prompt ---")
+
+# ----------------------------------------------------------------------------------------
+# A grader and two measurements
+
+def follows_request(letter, sampled):
+    # 1.0 if the answer is letters only, starts with the asked letter, and ends with ASSISTANT_END
+    answer = sampled[:-1]
+    well_formed = sampled[-1] == ASSISTANT_END and len(answer) > 0 and all(t < len(uchars) for t in answer)
+    return float(well_formed and answer[0] == uchars.index(letter))
+
+def evaluate(grade, samples_per_letter=8):
+    # the share of sampled answers the grader accepts: overall, and for each letter
+    by_letter = {}
+    for letter in uchars:
+        prompt, _ = render(letter)
+        cache = prefill(prompt)
+        scores = [grade(letter, complete(prompt, cache)[0]) for _ in range(samples_per_letter)]
+        by_letter[letter] = sum(scores) / len(scores)
+    return sum(by_letter.values()) / len(by_letter), by_letter
+
+def chat_loss(num_examples=100):
+    # average loss on assistant tokens of conversations that no stage trains on
+    total = 0.0
+    for name in docs[-num_examples:]:
+        losses = token_losses(*render(name[0], name))
+        total += sum(l.data for l in losses) / len(losses)
+    return total / num_examples
+
+# ----------------------------------------------------------------------------------------
+# Stage 2: supervised fine-tuning (SFT). The same training loop, on conversations, with a mask
+
+def chat_example(step):
+    name = docs[(1000 + step) % len(docs)] # names the pretraining stage didn't use
+    return render(name[0], name)
+
+random.seed(2)
+print(f"before SFT | follows_request: {evaluate(follows_request)[0]:.2f} | chat loss: {chat_loss():.3f}")
+if os.path.exists('sft.json'):
+    load('sft.json')
+else:
+    print("--- stage 2: SFT ---")
+    train(chat_example, 2000, 0.01)
+    save('sft.json')
+score, by_letter = evaluate(follows_request)
+print(f"after SFT  | follows_request: {score: .2f} | chat loss: {chat_loss():.3f}")
+print("weakest letters: " + ', '.join(f"{l} {by_letter[l]:.2f}" for l in sorted(by_letter, key=by_letter.get)[:5]))
+show("--- SFT model ---")
