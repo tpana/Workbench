@@ -335,3 +335,30 @@ score, by_letter = evaluate(follows_request)
 print(f"after SFT  | follows_request: {score:.2f} | chat loss: {chat_loss():.3f}")
 print("weakest letters: " + ', '.join(f"{l} {by_letter[l]:.2f}" for l in sorted(by_letter, key=by_letter.get)[:5]))
 show("--- SFT model ---")
+
+# ----------------------------------------------------------------------------------------
+# Stage 2b: Fix the rare letters: u and x
+
+names_by_letter = {letter: [] for letter in uchars}
+for name in docs[1000:-100]: # skip pretraining names and the 100 that chat_loss holds out
+    names_by_letter[name[0]].append(name)
+    
+def mixed_example(step):
+    if step % 2 == 0:
+        return chat_example(step) # half the steps: names as they come, usually common letters
+    letter = random.choice(uchars) # other half: every letter equally likely
+    name = random.choice(names_by_letter[letter])
+    return render(name[0], name)
+
+random.seed(4)
+if os.path.exists('sft_mix.json'):
+    load('sft_mix.json')
+else: 
+    print("--- stage 2b: SFT on the mixture ---")
+    load('base.json') # start again from the pretrained model, not from sft.json
+    train(mixed_example, 2000, 0.01)
+    save('sft_mix.json')
+score, by_letter = evaluate(follows_request)
+print(f"after mix | follows_request: {score:.2f} | chat loss: {chat_loss():.3f}")
+print("weakest letters: " + ', '.join(f"{l} {by_letter[l]:.2f}" for l in sorted(by_letter, key=by_letter.get)[:5]))
+show("--- SFT mix model ---")
