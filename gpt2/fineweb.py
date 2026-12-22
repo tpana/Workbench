@@ -17,8 +17,8 @@ from tqdm import tqdm # pip install tqdm
 # --------------------------------------------
 local_dir = "edu_fineweb10B"
 remote_name = "sample-10BT"
-shard_size = int(1e7) # 10M tokens per shard (down from 100M tokens per shard, total of 100 shards, for time reasons)
-max_shards = 3 # down from 100 for time reasons
+shard_size = int(1e8) # 100M tokens per shard
+max_shards = 61 # 1 val + 60 train shards (6.0B tokens) for the 5.05BT desktop run
 
 # init the tokenizer
 enc = tiktoken.get_encoding("gpt2")

@@ -34,6 +34,7 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 from transformers import GPT2LMHeadModel
+from datasets import load_dataset
 
 # ------------------------------------------------------------------------------------------
 DATA_CACHE_DIR = os.path.join(os.path.dirname(__file__), "hellaswag")
@@ -53,22 +54,21 @@ def download_file(url: str, fname: str, chunk_size=1024):
             size = file.write(data)
             bar.update(size)
     
-hellaswags = {
-    "train": "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_train.jsonl",
-    "val": "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_val.jsonl",
-    "test": "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_test.jsonl",
-}
+hf_splits = {"train": "train", "val": "validation", "test":"test"}
 
 enc = tiktoken.get_encoding("gpt2")
 
 def download(split):
     """Downloads HellaSwag DATA_CACHE_DIR"""
     os.makedirs(DATA_CACHE_DIR, exist_ok=True)
-    data_url = hellaswags[split]
     data_filename = os.path.join(DATA_CACHE_DIR, f"hellaswag_{split}.jsonl")
     if not os.path.exists(data_filename):
-        print(f"Downloading {data_url} to {data_filename}...")
-        download_file(data_url, data_filename)
+        print(f"Downloading Rowan/hellaswag ({hf_splits[split]}) to {data_filename}...")
+        ds = load_dataset("Rowan/hellaswag", split=hf_splits[split])
+        with open(data_filename, "w") as f:
+            for example in ds:
+                example["label"] = int(example["label"]) if example["label"] != "" else -1
+                f.write(json.dumps(example) + "\n")
         
 def render_example(example):
     """

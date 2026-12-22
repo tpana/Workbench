@@ -339,11 +339,11 @@ torch.manual_seed(1337)
 if torch.cuda.is_available():
     torch.cuda.manual_seed(1337)
 
-total_batch_size = 65536 # (previously 524288) = 2**19, ~0.5M, in number of tokens
-B = 8   # micro batch size
+total_batch_size = 524288 # 2**19, ~0.5M, in number of tokens
+B = 4   # micro batch size (for 8 GB 3060 Ti; B=8 would leave only ~0.5GB to spare)
 T = 1024 # sequence length
 assert total_batch_size % (B * T * ddp_world_size) == 0, "make sure total_batch_size is divisible by B * T * ddp_world_size"
-grad_accum_steps = total_batch_size // (B * T * ddp_world_size) # With (B, T) = (8, 1024), grad_accum_steps = 64
+grad_accum_steps = total_batch_size // (B * T * ddp_world_size)
 if master_process:
     print(f"total desired batch size: {total_batch_size}")
     print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
@@ -356,7 +356,8 @@ torch.set_float32_matmul_precision('high') # does nothing on Mac
 # create model
 model = GPT(GPTConfig(vocab_size=50304)) # (50257 -> 50304) = (ugly -> nice)
 model.to(device)
-use_compile = False # torch.compile intereferes with HellaSwag eval and Generation. TODO fix (never fixed)
+plain_model = model
+use_compile = True
 if use_compile:
     model = torch.compile(model)
 if ddp:
@@ -365,8 +366,9 @@ raw_model = model.module if ddp else model # always contains the "raw" unwrapped
 
 max_lr = 6e-4
 min_lr = max_lr * 0.1
-warmup_steps = 11
-max_steps = 305 # 20M train tokens / 65,536 per step ~= 1 epoch
+warmup_steps = 361 # 715/19,073 of the run = the lecture's warmup fraction
+max_steps = 9640 # ~48h on my 3060 Ti: 9,640 x 524,288 = 5.05B
+ckpt_every = 100
 def get_lr(it):
     # 1) linear warmpup for warmup_steps steps
     if it < warmup_steps:
@@ -388,10 +390,26 @@ optimizer = raw_model.configure_optimizers(weight_decay=0.1, learning_rate=6e-4,
 log_dir = "log"
 os.makedirs(log_dir, exist_ok=True)
 log_file = os.path.join(log_dir, f"log.txt")
-with open(log_file, "w") as f: # open for writing to clear the file
-    pass
+ckpt_path = os.path.join(log_dir, "ckpt_latest.pt")
 
-for step in range(max_steps):
+# resume from the latest checkpoint if there is one, otherwise start fresh
+start_step = 0
+if os.path.exists(ckpt_path):
+    ckpt = torch.load(ckpt_path, map_location=device)
+    plain_model.load_state_dict(ckpt['model'])
+    optimizer.load_state_dict(ckpt['optimizer'])
+    train_loader.current_shard = ckpt['shard'] # put the data loader back where it was
+    train_loader.tokens = load_tokens(train_loader.shards[train_loader.current_shard])
+    train_loader.current_position = ckpt['position']
+    start_step = ckpt['step'] + 1
+    if master_process:
+        print(f"resuming from step {ckpt['step']} ({ckpt_path})")
+    del ckpt # drop the loaded dict so its copy of the weights doesn't sit in GPU memory all run
+else:
+    with open(log_file, "w") as f: # fresh run; clear the log
+        pass
+
+for step in range(start_step, max_steps):
     t0 = time.time()
     last_step = (step == max_steps - 1)
     
@@ -417,7 +435,7 @@ for step in range(max_steps):
                 f.write(f"{step} val {val_loss_accum.item():.4f}\n")
                 
     # once in a while evaluate hellaswag
-    if (step % 250 == 0 or last_step) and (not use_compile):
+    if step % 250 == 0 or last_step:
         num_correct_norm = 0
         num_total = 0
         for i, example in enumerate(iterate_examples("val")):
@@ -431,7 +449,7 @@ for step in range(max_steps):
             # get the logits
             with torch.no_grad():
                 with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
-                    logits, loss = model(tokens)
+                    logits, loss = plain_model(tokens)
                 pred_norm = get_most_likely_row(tokens, mask, logits)
             num_total += 1
             num_correct_norm += int(pred_norm == label)
@@ -450,7 +468,7 @@ for step in range(max_steps):
                 f.write(f"{step} hella {acc_norm:.4f}\n")
     
     # once in a while generate from the model (except step 0, which is noise)
-    if ((step > 0 and step % 250 == 0) or last_step) and (not use_compile):
+    if (step > 0 and step % 250 == 0) or last_step:
         model.eval()
         num_return_sequences = 4
         max_length = 32
@@ -464,7 +482,7 @@ for step in range(max_steps):
             # forward the model to get the logits
             with torch.no_grad():
                 with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
-                    logits, loss = model(xgen) # (B, T, vocab_size)
+                    logits, loss = plain_model(xgen) # (B, T, vocab_size)
                 # take the logits at the last position
                 logits = logits[:, -1, :] # (B, vocab_size)
                 # get the probabilities
@@ -524,6 +542,18 @@ for step in range(max_steps):
         print(f"step {step} | loss: {loss_accum.item():.6f} | lr: {lr:.4e} | norm: {norm:.4f} | dt: {dt*1000:.2f}ms | tok/sec: {tokens_per_sec}")
         with open(log_file, "a") as f:
             f.write(f"{step} train {loss_accum.item():.6f}\n")
+    # save a resumable checkpoint every ckpt_every steps and at the end
+    if master_process and step > 0 and (step % ckpt_every == 0 or last_step):
+        checkpoint = {
+            'model': plain_model.state_dict(),
+            'optimizer': optimizer.state_dict(),
+            'config': vars(plain_model.config),
+            'step': step,
+            'shard': train_loader.current_shard,
+            'position': train_loader.current_position,
+        }
+        torch.save(checkpoint, ckpt_path + ".tmp")
+        os.replace(ckpt_path + ".tmp", ckpt_path) # swap in the new checkpoint only once it is fully written
 
 if ddp:
     destroy_process_group()
