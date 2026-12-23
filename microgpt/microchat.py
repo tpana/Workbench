@@ -317,7 +317,7 @@ def chat_loss(num_examples=100):
     return total / num_examples
 
 # ----------------------------------------------------------------------------------------
-# Stage 2: supervised fine-tuning (SFT). The same training loop, on conversations, with a mask
+# Stage 3: supervised fine-tuning (SFT). The same training loop, on conversations, with a mask
 
 def chat_example(step):
     name = docs[(1000 + step) % len(docs)] # names the pretraining stage didn't use
@@ -337,7 +337,7 @@ print("weakest letters: " + ', '.join(f"{l} {by_letter[l]:.2f}" for l in sorted(
 show("--- SFT model ---")
 
 # ----------------------------------------------------------------------------------------
-# Stage 2b: Fix the rare letters: u and x
+# Stage 3b: Fix the rare letters: u and x
 
 names_by_letter = {letter: [] for letter in uchars}
 for name in docs[1000:-100]: # skip pretraining names and the 100 that chat_loss holds out
@@ -362,3 +362,42 @@ score, by_letter = evaluate(follows_request)
 print(f"after mix | follows_request: {score:.2f} | chat loss: {chat_loss():.3f}")
 print("weakest letters: " + ', '.join(f"{l} {by_letter[l]:.2f}" for l in sorted(by_letter, key=by_letter.get)[:5]))
 show("--- SFT mix model ---")
+
+# ----------------------------------------------------------------------------------------
+# Stage 4: reinforcement learning (RL). No example answers, only a grader.
+
+def five_letters(letter, sampled):
+    # the reward: 1.0 for an answer that is exactly five letters long, and starts with correct letter (follows request)
+    return float(follows_request(letter, sampled) and len(sampled) == 6) # five letters and end token
+
+def reinforce(grade, num_steps, lr, num_samples=16):
+    new_optimizer()
+    recent = []
+    for step in range(num_steps):
+        letter = random.choice(uchars)
+        prompt, _ = render(letter)
+        cache = prefill(prompt)
+        rollouts = [complete(prompt, cache) for _ in range(num_samples)] # attempt the same prompt many times
+        rewards = [grade(letter, sampled) for sampled, logps in rollouts] # grade every attempt
+        mean_reward = sum(rewards) / num_samples
+        advantages = [r - mean_reward for r in rewards] # better or worse than this prompt's average?
+        num_tokens = sum(len(sampled) for sampled, logps in rollouts)
+        objective = sum(a * sum(logps) for a, (sampled, logps) in zip(advantages, rollouts))
+        loss = (-1 / num_tokens) * objective # minimizing this raises the log-prob of better attempts
+        loss.backward()
+        adam_update(lr * (1 - step / num_steps))
+        recent = recent[-49:] + [mean_reward]
+        print(f"step {step+1:4d} / {num_steps:4d} | reward {mean_reward:.2f} | last 50: {sum(recent)/len(recent):.2f}", end='\r')
+    print()
+        
+def report(label):
+    print(f"{label} | five_letters: {evaluate(five_letters)[0]:.2f} | follows_request: {evaluate(follows_request)[0]:.2f} | chat loss: {chat_loss():.3f}")
+    
+random.seed(3)
+load('sft.json')
+report("before RL")
+print("--- stage 4: RL ---")
+reinforce(five_letters, 200, 0.002)
+save('rl.json')
+report("after RL ")
+show("--- RL model ---")
