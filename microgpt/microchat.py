@@ -14,6 +14,7 @@ random.seed(42) # Let there be order among chaos
 # For chat
 import json     # json.dump, json.load
 import gc       # gc.disable
+import sys      # sys.argv
 gc.disable()    # the scalar engine makes millions of small objects; stop Python form re-scanning them for gabage
 
 # Let there be a Dataset `docs`: list[str] of documents (eg. a list of names)
@@ -114,9 +115,9 @@ def rmsnorm(x):
     scale = (ms + 1e-5) ** -0.5
     return [xi * scale for xi in x]
 
-def gpt(token_id, pos_id, keys, values):
-    tok_emb = state_dict['wte'][token_id] # token embedding
-    pos_emb = state_dict['wpe'][pos_id] # position embedding
+def gpt(token_id, pos_id, keys, values, sd=state_dict, head='lm_head'):
+    tok_emb = sd['wte'][token_id] # token embedding
+    pos_emb = sd['wpe'][pos_id] # position embedding
     x = [t + p for t, p in zip(tok_emb, pos_emb)] # joint token and position embedding
     x = rmsnorm(x) # note: not redundant due to backward pass via the residual connection
     
@@ -124,9 +125,9 @@ def gpt(token_id, pos_id, keys, values):
         # 1) Multi-head Attention block
         x_residual = x
         x = rmsnorm(x)
-        q = linear(x, state_dict[f'layer{li}.attn_wq'])
-        k = linear(x, state_dict[f'layer{li}.attn_wk'])
-        v = linear(x, state_dict[f'layer{li}.attn_wv'])
+        q = linear(x, sd[f'layer{li}.attn_wq'])
+        k = linear(x, sd[f'layer{li}.attn_wk'])
+        v = linear(x, sd[f'layer{li}.attn_wv'])
         keys[li].append(k)
         values[li].append(v)
         x_attn = []
@@ -139,17 +140,17 @@ def gpt(token_id, pos_id, keys, values):
             attn_weights = softmax(attn_logits)
             head_out = [sum(attn_weights[t] * v_h[t][j] for t in range(len(v_h))) for j in range(head_dim)]
             x_attn.extend(head_out)
-        x = linear(x_attn, state_dict[f'layer{li}.attn_wo'])
+        x = linear(x_attn, sd[f'layer{li}.attn_wo'])
         x = [a + b for a, b in zip(x, x_residual)]
         # 2) MLP block
         x_residual = x
         x = rmsnorm(x)
-        x = linear(x, state_dict[f'layer{li}.mlp_fc1'])
+        x = linear(x, sd[f'layer{li}.mlp_fc1'])
         x = [xi.relu() for xi in x]
-        x = linear(x, state_dict[f'layer{li}.mlp_fc2'])
+        x = linear(x, sd[f'layer{li}.mlp_fc2'])
         x = [a + b for a, b in zip(x, x_residual)]
         
-    logits = linear(x, state_dict['lm_head'])
+    logits = linear(x, sd[head])
     return logits
 
 # Let there be Adam, the blessed optimizer and its buffers
@@ -159,7 +160,7 @@ v = [0.0] * len(params) # second moment buffer
 
 adam_steps = 0 # updates the optimizer has made in the current stage
 # Adam optimizer update: update the model parameters based on the corresponding gradients
-def adam_update(lr):
+def adam_update(lr, params=params, m=m, v=v):
     global adam_steps
     adam_steps += 1
     for i, p in enumerate(params):
@@ -177,12 +178,12 @@ def new_cache():
     return [[] for _ in range(n_layer)], [[] for _ in range(n_layer)]
 
 # The old training loop + a mask
-def token_losses(tokens, mask=None):
+def token_losses(tokens, mask=None, sd=state_dict):
     # the loss at each position whose target has mask 1 (at every position if there is no mask)
     keys, values = new_cache()
     losses = []
     for pos_id in range(min(block_size, len(tokens) - 1)):
-        logits = gpt(tokens[pos_id], pos_id, keys, values)
+        logits = gpt(tokens[pos_id], pos_id, keys, values, sd)
         if mask is None or mask[pos_id + 1] == 1:
             probs = softmax(logits)
             losses.append(-probs[tokens[pos_id + 1]].log())
@@ -213,14 +214,14 @@ def train(make_example, num_steps, lr):
 # Checkpoints: save and load
 # To be used for saving and loading between stages: 
 # base_checkpoints, chatsft_checkpoints, chatrl_checkpoints
-def save(path):
+def save(path, sd=state_dict):
     with open(path, 'w') as f:
-        json.dump({name: [[p.data for p in row] for row in mat] for name, mat in state_dict.items()}, f)
+        json.dump({name: [[p.data for p in row] for row in mat] for name, mat in sd.items()}, f)
         
-def load(path):
+def load(path, sd=state_dict):
     with open(path) as f:
         saved = json.load(f)
-    for name, mat in state_dict.items():
+    for name, mat in sd.items():
         for row, saved_row in zip(mat, saved[name]):
             for p, x in zip(row, saved_row):
                 p.data = x
@@ -370,7 +371,7 @@ def five_letters(letter, sampled):
     # the reward: 1.0 for an answer that is exactly five letters long, and starts with correct letter (follows request)
     return float(follows_request(letter, sampled) and len(sampled) == 6) # five letters and end token
 
-def reinforce(grade, num_steps, lr, num_samples=16):
+def reinforce(grade, num_steps, lr, num_samples=16, beta=0.0, ref=None):
     new_optimizer()
     recent = []
     for step in range(num_steps):
@@ -379,6 +380,10 @@ def reinforce(grade, num_steps, lr, num_samples=16):
         cache = prefill(prompt)
         rollouts = [complete(prompt, cache) for _ in range(num_samples)] # attempt the same prompt many times
         rewards = [grade(letter, sampled) for sampled, logps in rollouts] # grade every attempt
+        mean_grade = sum(rewards) / num_samples # what the grader said, before any penalty
+        if beta > 0: # the leash. An answer pays beta for every nat it is more likely now than under the reference
+            rewards = [r - beta * (sum(lp.data for lp in logps) - answer_logp(letter, sampled, ref))
+                       for r, (sampled, logps) in zip(rewards, rollouts)]
         mean_reward = sum(rewards) / num_samples
         advantages = [r - mean_reward for r in rewards] # better or worse than this prompt's average?
         num_tokens = sum(len(sampled) for sampled, logps in rollouts)
@@ -387,7 +392,7 @@ def reinforce(grade, num_steps, lr, num_samples=16):
         loss.backward()
         adam_update(lr * (1 - step / num_steps))
         recent = recent[-49:] + [mean_reward]
-        print(f"step {step+1:4d} / {num_steps:4d} | reward {mean_reward:.2f} | last 50: {sum(recent)/len(recent):.2f}", end='\r')
+        print(f"step {step+1:4d} / {num_steps:4d} | grade {mean_grade:.2f} | last 50: {sum(recent)/len(recent):.2f}", end='\r')
     print()
         
 def report(label):
@@ -396,8 +401,12 @@ def report(label):
 random.seed(3)
 load('sft.json')
 report("before RL")
-print("--- stage 4: RL ---")
-reinforce(five_letters, 200, 0.002)
-save('rl.json')
+if os.path.exists('rl.json'):
+    load('rl.json')
+else:
+    print("--- stage 4: RL ---")
+    reinforce(five_letters, 200, 0.002)
+    save('rl.json')
+random.seed(30)
 report("after RL ")
 show("--- RL model ---")
