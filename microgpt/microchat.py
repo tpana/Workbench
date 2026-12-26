@@ -391,7 +391,7 @@ def reinforce(grade, num_steps, lr, num_samples=16, beta=0.0, ref=None):
         loss = (-1 / num_tokens) * objective # minimizing this raises the log-prob of better attempts
         loss.backward()
         adam_update(lr * (1 - step / num_steps))
-        recent = recent[-49:] + [mean_reward]
+        recent = recent[-49:] + [mean_grade]
         print(f"step {step+1:4d} / {num_steps:4d} | grade {mean_grade:.2f} | last 50: {sum(recent)/len(recent):.2f}", end='\r')
     print()
         
@@ -410,3 +410,145 @@ else:
 random.seed(30)
 report("after RL ")
 show("--- RL model ---")
+
+# ----------------------------------------------------------------------------------------
+# Session 5. A reference model and a leash
+
+def copy_weights():
+    # the weights as they are right now, as a second, separate model
+    return {name: [[Value(p.data) for p in row] for row in mat] 
+            for name, mat in state_dict.items()}
+
+def answer_logp(letter, sampled, sd):
+    # the log-probability that the model with weights sd gives to a sampled answer
+    prompt, _ = render(letter)
+    return -sum(l.data for l in token_losses(prompt + sampled, [0] * 
+                                             len(prompt) + [1] * len(sampled), sd))
+
+def drift(ref, samples_per_letter=4):
+    # how far the model has moved from the reference, in nats: an estimate of KL divergence
+    total = 0.0
+    for letter in uchars:
+        prompt, _ = render(letter)
+        cache = prefill(prompt)
+        for _ in range(samples_per_letter):
+            sampled, logps = complete(prompt, cache)
+            total += sum(lp.data for lp in logps) - answer_logp(letter, sampled, ref)
+    return total / (len(uchars) * samples_per_letter)
+
+def stage(path, title, seed, run):
+    # run a stage once, starting from SFT model, and save result. 
+    # on later runs the file is already there
+    
+    if not os.path.exists(path):
+        print(f"--- {title} ---")
+        random.seed(seed)
+        load('sft.json')
+        run()
+        save(path)
+        
+def card(path, *graders):
+    # one line on a saved model: each grader's average, the two old
+                    # measurements, and the drift from the reference
+    load(path)
+    random.seed(0)
+    grades = ' | '.join(f"{g.__name__}: {evaluate(g)[0]:.2f}" for g in graders)
+    print(f"{path:14s} | {grades} | follows_request:"
+          f"{evaluate(follows_request)[0]:.2f} | chat loss: {chat_loss():.3f} | drift:"
+          f"{drift(ref):.2f}")
+    
+load('sft.json')
+ref = copy_weights() # the SFT model kept as is: the reference for the rest of this session
+stage('leash.json', "stage 5: RL with a leash", 5, lambda:
+    reinforce(five_letters, 200, 0.002, beta=0.1, ref=ref))
+for path in ['sft.json', 'rl.json', 'leash.json']:
+    card(path, five_letters)
+show("--- leashed RL model ---")
+
+# ----------------------------------------------------------------------------------------
+# Preferences: generate two answers to one request, and a judge picks the better one
+
+# The judge's preference (stand-in; later human preference)
+def ends_in_a(letter, sampled):
+    # a stand-in for a person's taste, simple enough to check: 1.0 for a 
+    # finished answer whose last letter is a
+    return float(len(sampled) > 1 and sampled[-1] == ASSISTANT_END and 
+                 sampled[-2] == uchars.index('a'))
+    
+def simulated_judge(letter, first, second):
+    # returns the answer this judge prefers, or None when it's indifferent.
+    a, b = ends_in_a(letter, first), ends_in_a(letter, second)
+    return None if a == b else (first if a > b else second)
+
+def collect(judge, num_pairs):
+    # sample two answers to the same request, ask the judge, and keep
+    # (letter, winner, loser)
+    pairs = []
+    while len(pairs) < num_pairs:
+        letter = random.choice(uchars)
+        prompt, _ = render(letter)
+        cache = prefill(prompt)
+        first, second = complete(prompt, cache)[0], complete(prompt, cache)[0]
+        winner = None if first == second else judge(letter, first, second)
+        if winner is not None:
+            pairs.append((letter, winner, second if winner is first else first))
+    return pairs
+
+random.seed(6)
+load('sft.json') # preferences are collected on the SFT model's answers
+train_pairs, test_pairs = collect(simulated_judge, 100), collect(simulated_judge, 100)
+print("three pairs, winner first:", [(text(w[:-1]), text(l[:-1])) for _, w, l in train_pairs[:3]])
+
+# ----------------------------------------------------------------------------------------
+# The reward model: The same transformer with a one-number head, trained to agree with the judge
+
+def new_reward_model():
+    rd = copy_weights() # call with the SFT weights loaded: reward model starts as a copy of SFT model
+    rd['score'] = matrix(1, n_embd) # its new head: one number; lm_head had 31
+    return rd
+
+def score(rd, letter, sampled):
+    # run the whole conversation through the reward model.
+    # its score is what the head says at the last token
+    keys, values = new_cache()
+    for pos_id, token_id in enumerate(render(letter)[0] + sampled):
+        out = gpt(token_id, pos_id, keys, values, rd, 'score')
+    return out[0]
+
+def agreement(rd, pairs):
+    # the share of pairs where the reward model scores the judge's winner above the loser
+    return sum(score(rd, letter, winner).data > score(rd, letter, loser).data
+               for letter, winner, loser in pairs) / len(pairs)
+    
+def train_reward_model(rd, pairs, num_epochs, lr):
+    rd_params = [p for mat in rd.values() for row in mat for p in row]
+    rd_m, rd_v = [0.0] * len(rd_params), [0.0] * len(rd_params) # this network gets Adam buffers of its own
+    new_optimizer() # resets step count
+    num_steps = num_epochs * len(pairs)
+    recent = []
+    for step in range(num_steps):
+        letter, winner, loser = pairs[step % len(pairs)]
+        margin = score(rd, letter, winner) - score(rd, letter, loser)
+        loss = (1 + (-margin).exp()).log() # -log sigmoid(margin): small once winner scores well above the loser
+        loss.backward()
+        adam_update(lr * (1 - step / num_steps), rd_params, rd_m, rd_v)
+        recent = recent[-99:] + [loss.data]
+        print(f"step {step+1:4d} / {num_steps:4d} | loss {loss.data:.4f} | "
+              f"last 100: {sum(recent)/len(recent):.4f}", end='\r')
+    print()
+        
+def trained_reward_model(path, pairs):
+    # train once and save. On later runs, load
+    rd = new_reward_model()
+    if os.path.exists(path):
+        load(path, rd)
+    else:
+        train_reward_model(rd, pairs, 3, 0.01)
+        save(path, rd)
+    return rd
+
+random.seed(7)
+print("--- reward model, simulated judge ---")
+print(f"agreement before training: {agreement(new_reward_model(), test_pairs):.2f}")
+reward_model = trained_reward_model('reward_sim.json', train_pairs)
+print(f"agreement after training:  {agreement(reward_model, test_pairs):.2f} on 100 pairs it never saw")
