@@ -551,4 +551,86 @@ random.seed(7)
 print("--- reward model, simulated judge ---")
 print(f"agreement before training: {agreement(new_reward_model(), test_pairs):.2f}")
 reward_model = trained_reward_model('reward_sim.json', train_pairs)
-print(f"agreement after training:  {agreement(reward_model, test_pairs):.2f} on 100 pairs it never saw")
+print(f"agreement after training:  {agreement(reward_model, test_pairs):.2f} on 200 pairs it never saw")
+
+# ----------------------------------------------------------------------------------------
+# RL against the reward model: RL'H'F
+
+def learned_reward(letter, sampled):
+    return score(reward_model, letter, sampled).data
+
+stage('rlhf_free.json', "stage 6: RL against the reward model, no leash", 8,
+      lambda: reinforce(learned_reward, 200, 0.002))
+stage('rlhf.json', "stage 7: RL against the reward model, with the leash", 8,
+      lambda: reinforce(learned_reward, 200, 0.002, beta=0.5, ref=ref))
+for path in ['sft.json', 'rlhf_free.json', 'rlhf.json']:
+    card(path, learned_reward, ends_in_a)
+    show(f"--- {path} ---")
+    
+# ----------------------------------------------------------------------------------------
+# My taste: RLHF FOR REAL
+
+def me(letter, first, second):
+    # I am the judge: 1 or 2 to pick, anything else for no preference
+    print(f"    1: {text(first[:-1]):14s} 2: {text(second[:-1])}")
+    choice = input("    which do you prefer? ")
+    return first if choice == '1' else second if choice == '2' else None
+
+def my_pairs(path, num_pairs):
+    # my labels are the expensive part: saved every 10, loaded on later runs
+    pairs = []
+    if os.path.exists(path):
+        with open(path) as f:
+            pairs = json.load(f)
+    while len(pairs) < num_pairs:
+        print(f"{len(pairs)} of {num_pairs} labelled")
+        random.seed(9 + len(pairs)) # so resuming shows new pairs
+        pairs += collect(me, 10)
+        with open(path, 'w') as f:
+            json.dump(pairs, f)
+    return pairs
+    
+def likes(rd):
+    # what has the RM learned? Its ten highest- and 10 lowest-scoring of 208 fresh SFT answers
+    scored = []
+    for letter in uchars:
+        prompt, _ = render(letter)
+        cache = prefill(prompt)
+        for _ in range(8):
+            sampled = complete(prompt, cache)[0]
+            scored.append((score(rd, letter, sampled).data, text(sampled[:-1])))
+    scored.sort()
+    print("  it thinks you like:    ", ' '.join(name for _, name in scored[-10:]))
+    print("  it thinks you dislike:", ' '.join(name for _, name in scored[:10]))
+    
+def blind_test(path_a, path_b, num_trials=30):
+    # one answer from each model to the same request, in a random order. 
+    # I pick without knowing which is which
+    letters = [random.choice(uchars) for _ in range(num_trials)]
+    answers = {}
+    for path in (path_a, path_b):
+        load(path)
+        answers[path] = [complete(render(letter)[0])[0] for letter in letters]
+    wins, decided = 0, 0
+    for letter, a, b in zip(letters, answers[path_a], answers[path_b]):
+        b_first = random.random() < 0.5
+        winner = None if a == b else me(letter, b, a) if b_first else me(letter, a, b)
+        if winner is not None:
+            decided += 1
+            wins += winner is b
+    print(f"you preferred {path_b} in {wins} of {decided}")
+    
+random.seed(9)
+load('sft.json')
+mine = my_pairs('my_prefs.json', 200)
+print("--- reward model, my taste ---")
+reward_model = trained_reward_model('reward_mine.json', mine[:-20]) # learned_reward now scores with this one
+print(f"agreement on my 20 held-out pairs: {agreement(reward_model, mine[-20:]):.2f}")
+likes(reward_model)
+stage('rlhf_mine.json', "stage 8: RL against my RM, with the leash", 9,
+      lambda: reinforce(learned_reward, 200, 0.002, beta=0.5, ref=ref))
+card('rlhf_mine.json', learned_reward)
+show("--- the model tuned to my taste ---")
+if sys.argv[1:] == ['blind']: # python microchat.py blind
+    random.seed(10)
+    blind_test('sft.json', 'rlhf_mine.json')
