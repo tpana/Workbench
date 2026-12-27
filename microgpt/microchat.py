@@ -634,3 +634,42 @@ show("--- the model tuned to my taste ---")
 if sys.argv[1:] == ['blind']: # python microchat.py blind
     random.seed(10)
     blind_test('sft.json', 'rlhf_mine.json')
+    
+# ----------------------------------------------------------------------------------------
+# DPO: learn from the pairs directly, with no reward model and no sampling
+
+def gain(letter, answer):
+    # how much likelier the model finds this answer than the reference does, in nats
+    prompt, _ = render(letter)
+    mask = [0] * len(prompt) + [1] * len(answer)
+    logp = -sum(token_losses(prompt + answer, mask)) # the model in training: a Value, so it has gradients
+    return logp - answer_logp(letter, answer, ref)   # the reference: a plain number, so it stays fixed
+
+def dpo(pairs, num_epochs, lr, beta):
+    new_optimizer()
+    num_steps = num_epochs * len(pairs)
+    recent = []
+    for step in range(num_steps):
+        letter, winner, loser = pairs[step % len(pairs)]
+        margin = gain(letter, winner) - gain(letter, loser)
+        loss = (1 + (-beta * margin).exp()).log() # small once the winner has gained more than the loser
+        loss.backward()
+        adam_update(lr * (1 - step / num_steps))
+        recent = recent[-99:] + [loss.data]
+        print(f"step {step+1} / {num_steps:4d} | loss {loss.data:.4f} | "
+              f"last 100: {sum(recent)/len(recent):.4f}", end='\r')
+    print()
+    
+# 1) the simulated judge's pairs, at two values of beta
+stage('dpo.json', "stage 9: DPO, simulated judge", 11, lambda: dpo(train_pairs, 3, 0.002, beta=1.0))
+stage('dpo_b01.json', "stage 10: DPO, smaller beta", 11, lambda: dpo(train_pairs, 3, 0.002, beta=0.1))
+for path in ['rlhf.json', 'dpo.json', 'dpo_b01.json']:
+    card(path, ends_in_a)
+    
+# 2) my own pairs
+stage('dpo_mine.json', "stage 11: DPO, my taste", 12, lambda: dpo(mine[:-20], 3, 0.002, beta=1.0))
+card('dpo_mine.json', learned_reward)
+show("--- DPO on my taste ---")
+if sys.argv[1:] == ['blind_dpo']: # python microchat.py blind_dpo
+    random.seed(13)
+    blind_test('rlhf_mine.json', 'dpo_mine.json')
