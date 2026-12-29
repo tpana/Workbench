@@ -48,7 +48,7 @@ def batch(rows, max_len=512):
     # rows of (tokens, mask) as two tensors: inputs x, and targets y 
     # with -1 wherever the loss should skip
     rows = [(tokens[:max_len + 1], mask[:max_len + 1]) for tokens, mask in rows]
-    T = max(len(tokens) for tokens, mask in rows) - 1
+    T = max_len
     x = torch.full((len(rows), T), BOS)
     y = torch.full((len(rows), T), -1)
     for i, (tokens, mask) in enumerate(rows):
@@ -63,7 +63,7 @@ def masked_loss(x, y):
     return F.cross_entropy(logits.view(-1, logits.size(-1)).float(), y.view(-1), ignore_index=-1)
 
 @torch.no_grad()
-def complete(tokens, n=1, max_new=64, temperature=0.8, top_k=50):
+def complete(tokens, n=1, max_new=64, temperature=0.8, top_k=50, penalty=0.0):
     # n sampled continuations of one prompt, generated side by side.
     # Each is cut where it ends the turn
     model.eval()
@@ -71,7 +71,10 @@ def complete(tokens, n=1, max_new=64, temperature=0.8, top_k=50):
     for _ in range(max_new):
         with torch.autocast(device_type=device, dtype=torch.bfloat16):
             logits, _ = model(x[:, -1024:])
-        probs = F.softmax(logits[:, -1].float() / temperature, dim=-1)
+        logits = logits[:, -1].float()
+        used = x[:, len(tokens):] # the tokens this reply has used so far
+        logits.scatter_(1, used, logits.gather(1, used) - penalty) # make them less likely to come up again
+        probs = F.softmax(logits / temperature, dim=-1)
         topk_probs, topk_indices = torch.topk(probs, top_k, dim=-1)
         x = torch.cat((x, torch.gather(topk_indices, -1, torch.multinomial(topk_probs, 1))), dim=1)
         if all(BOS in row or ASSISTANT_END in row for row in x[:, len(tokens):].tolist()):
@@ -120,11 +123,18 @@ def chat_rows(i, B=8):
     # micro-batch number i of the training conversations
     return [render(train[j]['messages']) for j in range(i * B, (i + 1) * B)]
 
-def sft(make_rows, num_steps, lr, accum=4):
+def sft(make_rows, num_steps, lr, accum=4, ckpt_path=None, every=250):
     # make_rows(i) returns the rows of micro-batch i. One step is accum micro-batches
     optimizer = model.configure_optimizers(weight_decay=0.0, learning_rate=lr, device=device)
+    start = 0
+    if ckpt_path and os.path.exists(ckpt_path): # carry on from where an earlier run stopped
+        ckpt = torch.load(ckpt_path, map_location='cpu')
+        model.load_state_dict(ckpt['model'])
+        optimizer.load_state_dict(ckpt['optimizer'])
+        start = ckpt['step']
+        print(f"resuming after step {start}")
     model.train()
-    for step in range(num_steps):
+    for step in range(start, num_steps):
         t0 = time.time()
         loss_accum = 0.0
         for micro in range(accum):
@@ -132,12 +142,19 @@ def sft(make_rows, num_steps, lr, accum=4):
             loss = masked_loss(x, y) / accum
             loss_accum += loss.item()
             loss.backward()
+        assert loss_accum == loss_accum, "the loss is nan: stopping, so the last checkpoint stays good"
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         for group in optimizer.param_groups:
             group['lr'] = lr * min(1.0, 2 * (1 - step / num_steps)) # flat for first half, then 0
         optimizer.step()
         optimizer.zero_grad()
         print(f"step {step+1:4d} / {num_steps:4d} | loss {loss_accum:.4f} | {time.time() - t0:.2f}s", end='\n' if step % 25 == 0 else '\r')
+        if ckpt_path and (step + 1) % every == 0:
+            torch.save({'model': model.state_dict(), 'optimizer': optimizer.state_dict(),
+                        'config': vars(model.config), 'step': step + 1}, ckpt_path + '.tmp')
+            os.replace(ckpt_path + '.tmp', ckpt_path) # swap it in only once it's fully written
+            print(f"\nsaved at step {step+1} | chat loss: {chat_loss():.3f}")
+            model.train()
     print()
     
 torch.manual_seed(1)
@@ -156,3 +173,32 @@ else:
     model = load_model('sft.pt') # back to uncompiled model: sampling changes the length at every token.
 print(f"after SFT | chat loss: {chat_loss():.3f}")
 show("--- SFT model ---")
+
+# ----------------------------------------------------------------------------------
+# The long run: python chat.py long
+
+if sys.argv[1:] == ['long'] and not os.path.exists('sft_long.pt'):
+    print("--- stage 2, the long run ---")
+    model = load_model('../gpt2/log/ckpt_latest.pt') # from the base model again
+    model.compile()
+    sft(chat_rows, 10000, 1e-4, ckpt_path='long_ckpt.pt')
+    save_model('sft_long.pt')
+if os.path.exists('sft_long.pt'):
+    model = load_model('sft_long.pt')
+    print(f"after the long SFT | chat loss: {chat_loss():.3f}")
+    show("--- long SFT model ---")
+
+# ----------------------------------------------------------------------------------
+# Talk to it: python chat.py talk
+# Each turn renders the whole conversation history
+
+def talk():
+    messages = []
+    while True:
+        messages.append({'role': 'user', 'content': input("you: ")})
+        answer, _ = reply(messages, max_new=256, temperature=0.4, penalty=1.5)
+        print("bot:", answer)
+        messages.append({'role': 'assistant', 'content': answer})
+        
+if sys.argv[1:] == ['talk']:
+    talk()
