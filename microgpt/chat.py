@@ -1,0 +1,158 @@
+"""
+chat.py: my GPT-2 base model from unit 13, turned into a chat model.
+The four stages of microchat.py again, in PyTorch, on real conversations.
+"""
+
+import os, sys, time
+import torch
+from torch.nn import functional as F
+import tiktoken
+from datasets import load_dataset
+from model import GPT, GPTConfig
+
+device = 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
+enc = tiktoken.get_encoding('gpt2')
+
+# The chat tokens. GPT-2's tokenizer stops at id 50256 and the model has 50,304 rows,
+# so 47 ids never appeared in pretraining (padding). Four of them become the chat tokens.
+BOS = 50256 # <|endoftext|>, which began every document in pretraining
+USER_START, USER_END, ASSISTANT_START, ASSISTANT_END = 50257, 50258, 50259, 50260
+
+def load_model(path):
+    ckpt = torch.load(path, map_location='cpu')
+    model = GPT(GPTConfig(**ckpt['config']))
+    model.load_state_dict(ckpt['model'])
+    return model.to(device)
+
+def save_model(path):
+    # the weights and config, without the optimizer: ~500MB
+    torch.save({'model': model.state_dict(), 'config': vars(model.config)}, path)
+    
+# ----------------------------------------------------------------------------------
+# The chat format, and sampling
+
+def render(messages):
+    # a convo as (tokens, mask). mask=1 on tokens the assistant is trained to produce
+    tokens, mask = [BOS], [0]
+    for message in messages:
+        body = enc.encode_ordinary(message['content'])
+        if message['role'] == 'assistant':
+            tokens += [ASSISTANT_START] + body + [ASSISTANT_END]
+            mask += [0] + [1] * (len(body) + 1)
+        else: # a user turn. A system message is rendered as 1 more user turn
+            tokens += [USER_START] + body + [USER_END]
+            mask += [0] * (len(body) + 2)
+    return tokens, mask
+
+def batch(rows, max_len=512):
+    # rows of (tokens, mask) as two tensors: inputs x, and targets y 
+    # with -1 wherever the loss should skip
+    rows = [(tokens[:max_len + 1], mask[:max_len + 1]) for tokens, mask in rows]
+    T = max(len(tokens) for tokens, mask in rows) - 1
+    x = torch.full((len(rows), T), BOS)
+    y = torch.full((len(rows), T), -1)
+    for i, (tokens, mask) in enumerate(rows):
+        x[i, :len(tokens) - 1] = torch.tensor(tokens[:-1])
+        y[i, :len(tokens) - 1] = torch.tensor([t if keep else -1 for t, keep in zip(tokens[1:], mask[1:])])
+    return x.to(device), y.to(device)
+    
+def masked_loss(x, y):
+    # cross-entropy on the positions whose target is not -1
+    with torch.autocast(device_type=device, dtype=torch.bfloat16):
+        logits, _ = model(x)
+    return F.cross_entropy(logits.view(-1, logits.size(-1)).float(), y.view(-1), ignore_index=-1)
+
+@torch.no_grad()
+def complete(tokens, n=1, max_new=64, temperature=0.8, top_k=50):
+    # n sampled continuations of one prompt, generated side by side.
+    # Each is cut where it ends the turn
+    model.eval()
+    x = torch.tensor([tokens] * n, device=device)
+    for _ in range(max_new):
+        with torch.autocast(device_type=device, dtype=torch.bfloat16):
+            logits, _ = model(x[:, -1024:])
+        probs = F.softmax(logits[:, -1].float() / temperature, dim=-1)
+        topk_probs, topk_indices = torch.topk(probs, top_k, dim=-1)
+        x = torch.cat((x, torch.gather(topk_indices, -1, torch.multinomial(topk_probs, 1))), dim=1)
+        if all(BOS in row or ASSISTANT_END in row for row in x[:, len(tokens):].tolist()):
+            break
+    answers = []
+    for row in x[:, len(tokens):].tolist():
+        ends = [i for i, t in enumerate(row) if t in (BOS, ASSISTANT_END)]
+        answers.append(row[:ends[0] + 1] if ends else row)
+    return answers
+        
+def text(tokens):
+    return enc.decode([t for t in tokens if t < BOS]) # the special tokens have no text
+
+def reply(messages, **kwargs):
+    # the assistant's next turn, as text, and whether it ended the turn
+    sampled = complete(render(messages)[0] + [ASSISTANT_START], **kwargs)[0]
+    return text(sampled), sampled[-1] == ASSISTANT_END
+
+questions = ["Hi! How are you today?", "What is the capital of France?", "Why is the sky blue?", "Give me one tip for learning to cook."]
+
+def show(title):
+    print(title)
+    ended = 0
+    for question in questions:
+        answer, ok = reply([{'role': 'user', 'content': question}])
+        ended += ok
+        print(f"  you: {question}\n  bot: {answer!r}")
+    print(f"  ended its own turn: {ended} of {len(questions)}")
+    
+print("a conversation:", render([{'role': 'user', 'content': 'Hi'}, {'role': 'assistant', 'content': 'Hello!'}]))
+
+# ----------------------------------------------------------------------------------
+# Supervised fine-tuning: the pretraining loop, on conversations, with a mask
+
+@torch.no_grad()
+def chat_loss(num_batches=25, B=8):
+    # average loss on the assistant tokens of test conversations, which no stage trains on
+    model.eval()
+    total = 0.0
+    for k in range(num_batches):
+        x, y = batch([render(test[j]['messages']) for j in range(k * B, (k + 1) * B)])
+        total += masked_loss(x, y).item()
+    return total / num_batches
+
+def chat_rows(i, B=8):
+    # micro-batch number i of the training conversations
+    return [render(train[j]['messages']) for j in range(i * B, (i + 1) * B)]
+
+def sft(make_rows, num_steps, lr, accum=4):
+    # make_rows(i) returns the rows of micro-batch i. One step is accum micro-batches
+    optimizer = model.configure_optimizers(weight_decay=0.0, learning_rate=lr, device=device)
+    model.train()
+    for step in range(num_steps):
+        t0 = time.time()
+        loss_accum = 0.0
+        for micro in range(accum):
+            x, y = batch(make_rows(step * accum + micro))
+            loss = masked_loss(x, y) / accum
+            loss_accum += loss.item()
+            loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        for group in optimizer.param_groups:
+            group['lr'] = lr * min(1.0, 2 * (1 - step / num_steps)) # flat for first half, then 0
+        optimizer.step()
+        optimizer.zero_grad()
+        print(f"step {step+1:4d} / {num_steps:4d} | loss {loss_accum:.4f} | {time.time() - t0:.2f}s", end='\n' if step % 25 == 0 else '\r')
+    print()
+    
+torch.manual_seed(1)
+train = load_dataset("HuggingFaceTB/smol-smoltalk", split="train").shuffle(seed=42)
+test = load_dataset("HuggingFaceTB/smol-smoltalk", split="test")
+if os.path.exists('sft.pt'):
+    model = load_model('sft.pt')
+else:
+    model = load_model('../gpt2/log/ckpt_latest.pt')
+    show("--- base model, given a chat prompt ---")
+    print(f"before SFT | chat loss: {chat_loss():.3f}")
+    print("--- stage 2: SFT ---")
+    model.compile() # stage 2 only: every micro-batch has the same shape
+    sft(chat_rows, 625, 1e-4)
+    save_model('sft.pt')
+    model = load_model('sft.pt') # back to uncompiled model: sampling changes the length at every token.
+print(f"after SFT | chat loss: {chat_loss():.3f}")
+show("--- SFT model ---")
