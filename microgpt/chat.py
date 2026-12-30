@@ -37,8 +37,9 @@ def render(messages):
     for message in messages:
         body = enc.encode_ordinary(message['content'])
         if message['role'] == 'assistant':
-            tokens += [ASSISTANT_START] + body + [ASSISTANT_END]
-            mask += [0] + [1] * (len(body) + 1)
+            think = [THINK_START] + enc.encode_ordinary(message['think']) + [THINK_END] if 'think' in message else []
+            tokens += [ASSISTANT_START] + think + body + [ASSISTANT_END]
+            mask += [0] + [1] * (len(think) + len(body) + 1)
         else: # a user turn. A system message is rendered as 1 more user turn
             tokens += [USER_START] + body + [USER_END]
             mask += [0] * (len(body) + 2)
@@ -48,7 +49,7 @@ def batch(rows, max_len=512):
     # rows of (tokens, mask) as two tensors: inputs x, and targets y 
     # with -1 wherever the loss should skip
     rows = [(tokens[:max_len + 1], mask[:max_len + 1]) for tokens, mask in rows]
-    T = max_len
+    T = max(len(tokens) for tokens, mask in rows) - 1
     x = torch.full((len(rows), T), BOS)
     y = torch.full((len(rows), T), -1)
     for i, (tokens, mask) in enumerate(rows):
@@ -202,3 +203,71 @@ def talk():
         
 if sys.argv[1:] == ['talk']:
     talk()
+    
+# ----------------------------------------------------------------------------------
+# Session 7. Thinking: two more tokens, and a task that a program can check (spelling+counting)
+import random, re, zlib
+from collections import Counter
+
+THINK_START, THINK_END = 50261, 50262
+
+def common_words(n=1000):
+    # the n most frequent words of 4-10 letters in the first 2000 training convos
+    counts = Counter(w for j in range(2000) for m in train[j]['messages'] for w in re.findall(r"\b[a-z]{4,10}\b", m['content'].lower()))
+    return [w for w, c in counts.most_common(n)]
+
+def question(word, letter, think):
+    # one conversation: the question, then the answer, given at once or after counting on a scratchpad
+    count, steps = 0, []
+    for ch in word:
+        count += ch == letter
+        steps.append(f"{ch}={count}" if ch == letter else ch)
+    answer = {'role': 'assistant', 'content': str(count)}
+    if think:
+        answer['think'] = ' ' + ' '.join(steps)
+    return [{'role': 'user', 'content': f"How many times does the letter {letter} appear in the word {word}?"}, answer]
+
+def held_out(word, letter):
+    # one question in ten is kept out of training. A checksum picks it, so it is the same tenth on every run
+    return zlib.crc32(f"{word} {letter}".encode()) % 10 == 0
+
+def random_question():
+    # a word, and a letter that is usually in it
+    word = random.choice(words)
+    letter = random.choice(word) if random.random() < 0.8 else random.choice('abcdefghijklmnopqrstuvwxyz')
+    return word, letter
+
+random.seed(7)
+words = common_words()
+tests = []
+while len(tests) < 200: # 200 different questions that training never sees
+    word, letter = random_question()
+    if held_out(word, letter) and (word, letter) not in tests:
+        tests.append((word, letter))
+print("a question:", question('strawberry', 'r', True))
+print("its tokens:", render(question('strawberry', 'r', True))[0])
+print("ten words:", words[:10], "| three test questions:", tests[:3])
+
+# ----------------------------------------------------------------------------------
+# SFT on counting, with and without thinking
+
+def count_rows(i, B=64):
+    # a micro-batch of counting questions, half answered at once and half after thinking
+    rows = []
+    while len(rows) < B:
+        word, letter = random_question()
+        if not held_out(word, letter):
+            rows.append(render(question(word, letter, think=len(rows) % 2 == 0)))
+    return rows
+
+def mixed_rows(i):
+    # every second micro-batch is counting. The others carry on with conversations, where stage 2 stopped
+    return count_rows(i) if i % 2 else chat_rows(40000 + i // 2)
+
+if os.path.exists('think.pt'):
+    model = load_model('think.pt')
+else:
+    print("--- stage 3: SFT on counting, with and without thinking ---")
+    sft(mixed_rows, 800, 1e-4)
+    save_model('think.pt')
+print(f"after stage 3 | chat loss: {chat_loss():.3f}")
