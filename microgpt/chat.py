@@ -271,3 +271,59 @@ else:
     sft(mixed_rows, 800, 1e-4)
     save_model('think.pt')
 print(f"after stage 3 | chat loss: {chat_loss():.3f}")
+
+# ----------------------------------------------------------------------------------
+# Direct vs thinking: The same 200 questions, answered both ways. Does thinking help?
+
+digits = [enc.encode_ordinary(str(d))[0] for d in range(10)]
+
+def ask(word, letter):
+    # the question alone, rendered up to where the assistant starts
+    return render(question(word, letter, False)[:1])[0] + [ASSISTANT_START]
+
+@torch.no_grad()
+def first_token(word, letter):
+    # the model's probabilities for the first token of its answer
+    model.eval()
+    with torch.autocast(device_type=device, dtype=torch.bfloat16):
+        logits, _ = model(torch.tensor([ask(word, letter)], device=device))
+    return F.softmax(logits[0, -1].float(), dim=-1)
+
+def direct_answer(word, letter):
+    # no thinking: the likeliest of the ten digits, and how sure the model is of it
+    probs = first_token(word, letter)[digits]
+    probs = probs / probs.sum() 
+    return probs.argmax().item(), probs.max().item()
+
+def final_answer(sampled):
+    # the number after the thinking, or the whole turn when there was none.
+    # -1 if it is not a number
+    tail = text(sampled[sampled.index(THINK_END) + 1:] if THINK_END in sampled else sampled)
+    return int(tail) if tail.isascii() and tail.isdigit() else -1
+
+def think_answer(word, letter):
+    # thinking forced: the turn starts with <|think_start|>
+    # the model writes the rest, taking its likeliest token each time
+    sampled = complete(ask(word, letter) + [THINK_START], top_k=1)[0]
+    scratchpad = text(sampled[:sampled.index(THINK_END)]) if THINK_END in sampled else text(sampled)
+    return final_answer(sampled), scratchpad, len(sampled)
+
+def compare():
+    # each test question as (truth, direct answer, confidence, thinkin, answer, thinking tokens)
+    results = []
+    for word, letter in tests:
+        direct, confidence = direct_answer(word, letter)
+        thought, _, num_tokens = think_answer(word, letter)
+        results.append((word.count(letter), direct, confidence, thought, num_tokens))
+    n = len(results)
+    answer, times = Counter(r[0] for r in results).most_common(1)[0]
+    print(f"always answering {answer}: {times / n:.2f}")
+    print(f"direct:   {sum(r[1] == r[0] for r in results) / n:.2f}")
+    print(f"thinking: {sum(r[3] == r[0] for r in results) / n:.2f}, at "
+          f"{sum(r[4] for r in results) / n:.0f} tokens a question")
+    return results
+
+for word, letter in tests[:3]:
+    answer, scratchpad, _ = think_answer(word, letter)
+    print(f"  {word}, {letter}:{scratchpad} -> {answer}")
+results = compare()
