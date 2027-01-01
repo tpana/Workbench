@@ -309,7 +309,7 @@ def think_answer(word, letter):
     return final_answer(sampled), scratchpad, len(sampled)
 
 def compare():
-    # each test question as (truth, direct answer, confidence, thinkin, answer, thinking tokens)
+    # each test question as (truth, direct answer, confidence, thinking, answer, thinking tokens)
     results = []
     for word, letter in tests:
         direct, confidence = direct_answer(word, letter)
@@ -327,3 +327,25 @@ for word, letter in tests[:3]:
     answer, scratchpad, _ = think_answer(word, letter)
     print(f"  {word}, {letter}:{scratchpad} -> {answer}")
 results = compare()
+
+# ----------------------------------------------------------------------------------
+# Think only when unsure: answer directly when confident, otherwise think
+
+n = len(results)
+direct_acc = sum(r[1] == r[0] for r in results) / n
+think_acc = sum(r[3] == r[0] for r in results) / n
+
+print("threshold | thinks | accuracy | random | tokens")
+for threshold in [0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99]:
+    thinks, correct, tokens = 0, 0, 0
+    for truth, direct, confidence, thought, num_tokens in results:
+        if confidence >= threshold: # sure enough: answer directly
+            correct += direct == truth
+            tokens += 2
+        else: # unsure: think first
+            thinks += 1
+            correct += thought == truth
+            tokens += num_tokens
+    share = thinks / n
+    random_acc = direct_acc + share * (think_acc - direct_acc) # thinking on the same share, picked at random
+    print(f"{threshold:9.2f} | {share:6.2f} | {correct / n:8.2f} | {random_acc:6.2f} | {tokens / n:6.1f}")
